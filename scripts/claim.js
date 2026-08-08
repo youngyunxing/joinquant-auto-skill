@@ -1,15 +1,57 @@
 #!/usr/bin/env node
 const CDP = require('chrome-remote-interface');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execSync, spawn } = require('child_process');
+const os = require('os');
 const path = require('path');
 
 const CAPTCHA_SOLVER = path.join(__dirname, '..', 'captcha_solver.py');
+// 跨平台临时文件（Windows 走 %TEMP%，Linux/Mac 走 /tmp；captcha_solver.py 同目录）
+const TMP_RESP_FILE = path.join(os.tmpdir(), 'captcha_response.json');
+const TMP_HQ_IMG = path.join(os.tmpdir(), 'hq_img.png');
 const CANDIDATE_PORTS = [9223, 9224, 9225, 9226, 19222];
 let CDP_PORT = null;
+const PYTHON = findPython();
 const USERNAME = process.env.JOINQUANT_USERNAME || '';
 const PASSWORD = process.env.JOINQUANT_PASSWORD || '';
-const CHROME_PROFILE = '/Users/apple/Downloads/chrome_debug_profile';
+// 跨平台：独立调试 profile 放系统用户目录，Windows 走 %LOCALAPPDATA%
+const CHROME_PROFILE = process.env.JOINQUANT_CHROME_PROFILE || path.join(os.homedir(), 'chrome_debug_profile');
+
+// 找 Chrome 可执行文件（Windows 常见安装路径 + 环境变量覆盖）
+function findChrome() {
+  const platform = process.platform;
+  const candidates = [];
+  if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
+  if (platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+  } else if (platform === 'win32') {
+    candidates.push(
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      path.join(process.env.LOCALAPPDATA || '', 'Google\\Chrome\\Application\\chrome.exe'),
+    );
+  } else {
+    candidates.push('/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser');
+  }
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+// 找 Python（Windows 常见是 py/python，Mac/Linux 是 python3）
+function findPython() {
+  const candidates = process.env.PYTHON_PATH
+    ? [process.env.PYTHON_PATH]
+    : (process.platform === 'win32' ? ['py', 'python'] : ['python3', 'python']);
+  for (const c of candidates) {
+    try {
+      execSync(`${c} --version`, { stdio: 'ignore' });
+      return c;
+    } catch (e) { /* 下一个 */ }
+  }
+  return null;
+}
 
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
@@ -41,22 +83,23 @@ async function isChromeRunning(port) {
 
 // 自动启动 Chrome
 function startChrome(port) {
-  console.log(`[Chrome] Starting Chrome with debug port ${port}...`);
-  const chromeCmd = `/Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome \\
-    --user-data-dir="${CHROME_PROFILE}" \\
-    --remote-debugging-port=${port} \\
-    --no-first-run \\
-    --no-default-browser-check \\
-    --disable-features=AutofillServerCommunication,PasswordManager \\
-    --disable-single-click-autofill \\
-    --disable-autofill-keyboard-accessory-view \\
-    &`;
-
-  try {
-    execSync(chromeCmd, { stdio: 'ignore' });
-  } catch (e) {
-    // 后台启动会返回错误码，忽略
+  const chromePath = findChrome();
+  if (!chromePath) {
+    throw new Error('Chrome not found. Set CHROME_PATH env to your chrome executable.');
   }
+  console.log(`[Chrome] Starting ${chromePath} with debug port ${port}...`);
+  const args = [
+    `--user-data-dir=${CHROME_PROFILE}`,
+    `--remote-debugging-port=${port}`,
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-features=AutofillServerCommunication,PasswordManager',
+    '--disable-single-click-autofill',
+    '--disable-autofill-keyboard-accessory-view',
+  ];
+  // spawn 分离启动：Windows 用 detached+stdio ignore，Mac/Linux 加 & 语义（unref）
+  const child = spawn(chromePath, args, { stdio: 'ignore', detached: true });
+  child.unref();
 }
 
 // 等待 Chrome 调试端口就绪
@@ -93,7 +136,7 @@ async function solveCaptcha(client, retries = 3) {
       awaitPromise: true,
       returnByValue: true
     });
-    fs.writeFileSync('/tmp/captcha_response.json', captcharRes.result.value);
+    fs.writeFileSync(TMP_RESP_FILE, captcharRes.result.value);
 
     const hqImgRes = await Runtime.evaluate({
       expression: `
@@ -113,9 +156,11 @@ async function solveCaptcha(client, retries = 3) {
       await sleep(2000);
       continue;
     }
-    fs.writeFileSync('/tmp/hq_img.png', Buffer.from(hqImgRes.result.value.base64, 'base64'));
+    fs.writeFileSync(TMP_HQ_IMG, Buffer.from(hqImgRes.result.value.base64, 'base64'));
 
-    const solverOut = execSync(`python3 "${CAPTCHA_SOLVER}"`, { encoding: 'utf8' });
+    // 以命令行参数把两个临时文件路径传给 solver，避免 Node/Python tempdir 解析不一致
+    if (!PYTHON) throw new Error('Python not found. Set PYTHON_PATH env or install Python.');
+    const solverOut = execSync(`${PYTHON} "${CAPTCHA_SOLVER}" "${TMP_RESP_FILE}" "${TMP_HQ_IMG}"`, { encoding: 'utf8' });
     const match = solverOut.match(/GAP_X=(\d+)/);
     if (!match) {
       console.log('[Captcha] Failed to parse GAP_X, retrying...');
@@ -330,6 +375,9 @@ async function browseArticle(client, Runtime, Page) {
 }
 
 async function run() {
+  // ponytail: 记录是否为脚本启动的 Chrome；仅这种才在结束时关闭，避免误关用户已有浏览器
+  let startedByScript = false;
+
   // 探测可用的 Chrome 调试端口
   CDP_PORT = await findWorkingPort();
 
@@ -337,6 +385,7 @@ async function run() {
     console.log('[Chrome] No working port found, starting Chrome...');
     CDP_PORT = CANDIDATE_PORTS[0];
     startChrome(CDP_PORT);
+    startedByScript = true;
     await waitForChrome();
   }
 
@@ -356,7 +405,9 @@ async function run() {
     expression: `document.body.innerText`,
     returnByValue: true
   });
-  const isLoggedIn = pageText.result.value.includes('youngyunxing');
+  // 校验登录态：检查页面上出现的登录用户名（可配置，默认读环境变量 JOINQUANT_LOGIN_CHECK）
+  const loginCheckName = process.env.JOINQUANT_LOGIN_CHECK || USERNAME;
+  const isLoggedIn = loginCheckName && pageText.result.value.includes(loginCheckName);
 
   if (!isLoggedIn) {
     console.log('[Login] Not logged in, performing login...');
@@ -495,10 +546,8 @@ async function run() {
   // ==================== Phase 3: 领取所有"立即领取" ====================
   console.log('\n[Phase 3] Claiming all "立即领取" points...');
   const claimTasks = [
+    // ponytail: 策略/研究被克隆、文章被点赞、回答被采纳 需先去平台发文章/回答才可领，跳过
     { keyword: '浏览社区文章', name: 'Browse Article' },
-    { keyword: '策略被克隆', name: 'Strategy Cloned' },
-    { keyword: '研究被克隆', name: 'Research Cloned' },
-    { keyword: '文章被点赞', name: 'Article Liked' },
   ];
 
   for (const task of claimTasks) {
@@ -611,9 +660,14 @@ async function run() {
   console.log(`\n  Available: ${available.result.value}`);
   console.log(`  Total: ${total.result.value}`);
 
-  // 保留标签页，不关闭原有浏览器
-  console.log('[Cleanup] Done (tab preserved)');
-  await client.close();
+  if (startedByScript) {
+    console.log('[Cleanup] Closing Chrome (started by script)...');
+    try { await client.Browser.close(); } catch (e) { console.log('[Cleanup] Browser close:', e.message); }
+  } else {
+    // 复用用户已有浏览器：只断开 CDP，保留浏览器
+    console.log('[Cleanup] Done (existing browser preserved)');
+    await client.close();
+  }
 }
 
 run().catch(err => {
