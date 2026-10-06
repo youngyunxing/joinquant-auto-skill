@@ -4,8 +4,8 @@ from PIL import Image
 import numpy as np
 from scipy.signal import correlate2d
 
-def solve():
-    with open('/tmp/captcha_response.json', 'r') as f:
+def solve(resp_file, hq_file):
+    with open(resp_file, 'r') as f:
         content = f.read()
     start = content.find('{')
     if start == -1:
@@ -16,7 +16,7 @@ def solve():
     points = data['data']['point']
     bg_b64 = data['data']['bgImg'].split(',')[1]
     bg = Image.open(io.BytesIO(base64.b64decode(bg_b64)))
-    hq = Image.open('/tmp/hq_img.png')
+    hq = Image.open(hq_file)
 
     reconstructed = Image.new('RGBA', (363, 142))
     for i, p in enumerate(points):
@@ -39,4 +39,8 @@ def solve():
     print(f'GAP_X={best_x}')
 
 if __name__ == '__main__':
-    solve()
+    # 用法：python captcha_solver.py <response.json> <hq_img.png>
+    if len(sys.argv) < 3:
+        print('Usage: captcha_solver.py <response.json> <hq.png>', file=sys.stderr)
+        sys.exit(2)
+    solve(sys.argv[1], sys.argv[2])
